@@ -1,0 +1,19 @@
+name: Checks
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    name: Probe workflow contracts and helper tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - run: python3 scripts/test-http-failure-diagnostics.py
+      - run: python3 scripts/test-staging-csp-probe.py
+      - run: python3 scripts/check-uptime-workflows.py

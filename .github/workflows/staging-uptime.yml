@@ -1,0 +1,185 @@
+name: Staging uptime probe
+
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: staging-uptime-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  probe:
+    name: Check deployed staging preview
+    if: github.ref == 'refs/heads/main' && vars.STAGING_PROBE_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Verify HTTPS and expected noindex preview
+        env:
+          STAGING_URL: https://staging.2send.tools/
+        run: |
+          set -euo pipefail
+          page_file="$(mktemp)"
+          headers_file="$(mktemp)"
+          trap 'rm -f "$page_file" "$headers_file"' EXIT
+          curl_exit=0
+          status="$(curl --silent --show-error --user-agent '2send-staging-uptime/1.0 (+https://2send.tools)' --location --proto '=https' --proto-redir '=https' --max-redirs 3 --connect-timeout 10 --max-time 30 --dump-header "$headers_file" --output "$page_file" --write-out '%{http_code}' "$STAGING_URL")" || curl_exit=$?
+          if [[ "$curl_exit" != "0" || "$status" != "200" ]]; then
+            echo "::error::Staging homepage probe failed (curl exit $curl_exit, HTTP ${status:-unknown}). Sanitized response diagnostics follow."
+            python3 scripts/describe-http-failure.py "$headers_file" "$page_file"
+            exit 1
+          fi
+          if ! grep -Eiq '^cf-ray:[[:space:]]*[^[:space:]]+' "$headers_file"; then
+            echo '::error::Staging homepage returned 200 without a Cloudflare CF-Ray header.'
+            python3 scripts/describe-http-failure.py "$headers_file" "$page_file"
+            exit 1
+          fi
+          grep -Fq '<title>Large File Sharing Preview | 2send.tools</title>' "$page_file"
+          grep -Fq 'name="robots" content="noindex, nofollow"' "$page_file"
+
+      - name: Verify staging CSP remains active
+        env:
+          STAGING_ORIGIN: https://staging.2send.tools
+        run: |
+          set -euo pipefail
+          csp_check_url="$STAGING_ORIGIN/?csp-check=${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          headers="$(curl --fail --silent --show-error --user-agent '2send-staging-uptime/1.0 (+https://2send.tools)' --head --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 30 --header 'Cache-Control: no-cache' --write-out '\n2send-final-status:%{http_code}\n' "$csp_check_url")"
+          csp_transport_status="$(awk -F: '/^2send-final-status:/ { status = $2 } END { print status }' <<<"$headers")"
+          [[ "$csp_transport_status" == 200 ]]
+          headers="$(awk '
+            { sub(/\r$/, "") }
+            /^HTTP\// && !complete {
+              block = $0 ORS; code = $2; capture = 1
+              connect = tolower($0) ~ /^http\/[^ ]+[ \t]+200[ \t]+connection[ \t]+established[ \t]*$/
+              next
+            }
+            capture && /^$/ {
+              capture = 0
+              if (code ~ /^1[0-9][0-9]$/ || connect) { block = ""; next }
+              complete = 1
+              next
+            }
+            capture { block = block $0 ORS }
+            END { if (!complete) exit 1; printf "%s", block }
+          ' <<<"$headers")"
+          csp_status="$(awk 'NR == 1 { print $2 }' <<<"$headers")"
+          [[ "$csp_status" == 200 ]]
+          policy_count="$(grep -Eic '^content-security-policy:' <<<"$headers")"
+          [[ "$policy_count" == 1 ]]
+          csp_policy="$(awk 'tolower($0) ~ /^content-security-policy:/ { sub(/^[^:]*:[ \t]*/, ""); print }' <<<"$headers")"
+          [[ "$csp_policy" != *,* ]]
+          script_policy="$(awk -F';' '
+            {
+              for (i = 1; i <= NF; i++) {
+                directive = $i; sub(/^[ \t]*/, "", directive)
+                split(directive, words, /[ \t]+/)
+                if (tolower(words[1]) == "script-src") { count++; value = directive }
+                if (tolower(words[1]) ~ /^script-src-(elem|attr)$/) override = 1
+              }
+            }
+            END { if (count != 1 || override) exit 1; print value }
+          ' <<<"$csp_policy")"
+          grep -Eq "^script-src[[:space:]]+'self'[[:space:]]+'nonce-[A-Za-z0-9+/_-]+={0,2}'[[:space:]]+https://challenges[.]cloudflare[.]com[[:space:]]*$" <<<"$script_policy"
+          grep -Eiq '^strict-transport-security:.*max-age=31536000' <<<"$headers"
+          if grep -Eiq '^content-security-policy:.*script-src[^;]*(unsafe-inline|unsafe-eval)' <<<"$headers"; then
+            echo '::error::Staging CSP must not allow arbitrary inline or evaluated JavaScript.'
+            exit 1
+          fi
+
+      - name: Verify status page is published
+        env:
+          STAGING_STATUS_URL: https://staging.2send.tools/status
+        run: |
+          set -euo pipefail
+          page_file="$(mktemp)"
+          trap 'rm -f "$page_file"' EXIT
+          status="$(curl --fail --silent --show-error --user-agent '2send-staging-uptime/1.0 (+https://2send.tools)' --location --proto '=https' --proto-redir '=https' --max-redirs 3 --max-time 30 --output "$page_file" --write-out '%{http_code}' "$STAGING_STATUS_URL")"
+          test "$status" = "200"
+          grep -Fq '<title>Service Status | 2send.tools</title>' "$page_file"
+          grep -Fq 'This page is an informational snapshot' "$page_file"
+          grep -Fq 'Transfers: unavailable in this preview' "$page_file"
+
+      - name: Verify presigned transfer feature page is published accurately
+        env:
+          STAGING_FEATURES_URL: https://staging.2send.tools/features
+        run: |
+          set -euo pipefail
+          page_file="$(mktemp)"
+          trap 'rm -f "$page_file"' EXIT
+          status="$(curl --fail --silent --show-error --user-agent '2send-staging-uptime/1.0 (+https://2send.tools)' --location --proto '=https' --proto-redir '=https' --max-redirs 3 --max-time 30 --output "$page_file" --write-out '%{http_code}' "$STAGING_FEATURES_URL")"
+          test "$status" = "200"
+          grep -Fq '<title>Features | 2send.tools</title>' "$page_file"
+          grep -Fq 'Direct transfers with presigned URLs' "$page_file"
+          grep -Fq 'short-lived presigned URLs for upload parts and recipient downloads' "$page_file"
+          grep -Fq 'The public preview does not accept or deliver files' "$page_file"
+
+      - name: Verify help and entry routes are published
+        env:
+          STAGING_ORIGIN: https://staging.2send.tools
+        run: |
+          set -euo pipefail
+          for page in 'how-it-works/|How Transfers Will Work | 2send.tools' 'pricing/|Plans and Pricing | 2send.tools' 'security/|Security | 2send.tools' 'faq/|Frequently Asked Questions | 2send.tools' 'help/|Help Center | 2send.tools' 'help/upload-limits/|Planned upload limits | 2send.tools Help' 'terms/|Terms of Service Draft | 2send.tools' 'privacy/|Privacy Notice Draft | 2send.tools' 'acceptable-use/|Acceptable Use Draft | 2send.tools' 'report-abuse/|Report Abuse | 2send.tools' 'status/|Service Status | 2send.tools' 'contact/|Contact | 2send.tools' 'send/|Send Files Preview | 2send.tools'; do
+            route="${page%%|*}"
+            title="${page#*|}"
+            page_file="$(mktemp)"
+            trap 'rm -f "$page_file"' EXIT
+            status="$(curl --fail --silent --show-error --user-agent '2send-staging-uptime/1.0 (+https://2send.tools)' --location --proto '=https' --proto-redir '=https' --max-redirs 3 --max-time 30 --output "$page_file" --write-out '%{http_code}' "$STAGING_ORIGIN/$route")"
+            test "$status" = "200"
+            grep -Fq "<title>$title</title>" "$page_file"
+            grep -Fq 'name="robots" content="noindex, nofollow"' "$page_file"
+            printf 'Staging preview route is healthy: %s/%s\n' "$STAGING_ORIGIN" "$route"
+            rm -f "$page_file"
+          done
+
+      - name: Verify same-origin API remains closed
+        env:
+          STAGING_API_CONFIG_URL: https://staging.2send.tools/api/v1/config/public
+        run: |
+          set -euo pipefail
+          config_file="$(mktemp)"
+          headers_file="$(mktemp)"
+          trap 'rm -f "$config_file" "$headers_file"' EXIT
+          status="$(curl --fail --silent --show-error --user-agent '2send-staging-uptime/1.0 (+https://2send.tools)' --location --proto '=https' --proto-redir '=https' --max-redirs 3 --max-time 30 --dump-header "$headers_file" --output "$config_file" --write-out '%{http_code}' "$STAGING_API_CONFIG_URL")"
+          test "$status" = "200"
+          python3 - "$config_file" "$headers_file" <<'PY'
+          import json
+          import sys
+
+          with open(sys.argv[1], encoding="utf-8") as response_file:
+              response = json.load(response_file)
+
+          headers = {}
+          with open(sys.argv[2], encoding="iso-8859-1") as header_file:
+              for line in header_file:
+                  if line.startswith("HTTP/"):
+                      headers = {}
+                  elif ":" in line:
+                      name, value = line.split(":", 1)
+                      headers[name.strip().lower()] = value.strip()
+
+          cache_directives = {
+              directive.strip().lower()
+              for directive in headers.get("cache-control", "").split(",")
+          }
+          if "no-store" not in cache_directives:
+              raise SystemExit("Staging public API config response is missing Cache-Control: no-store.")
+          if "cf-ray" not in headers:
+              raise SystemExit("Staging public API config response did not pass through Cloudflare.")
+          if headers.get("strict-transport-security") != "max-age=31536000":
+              raise SystemExit("Staging public API config response is missing the one-year HSTS policy.")
+
+          data = response.get("data")
+          if not isinstance(data, dict):
+              raise SystemExit("Public API config response is missing its data object.")
+
+          for key in ("transfers_enabled", "funded_continuations_enabled", "account_auth_enabled", "account_transfer_uploads_enabled"):
+              if data.get(key) is not False:
+                  raise SystemExit(f"Staging safety gate {key} is not explicitly false.")
+          PY

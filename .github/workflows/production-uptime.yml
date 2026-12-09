@@ -1,0 +1,136 @@
+name: Production uptime probe
+
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: production-uptime-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  production-probe:
+    name: Check public production preview
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    env:
+      UPTIME_USER_AGENT: '2send-production-uptime/1.0 (+https://2send.tools)'
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Verify Cloudflare proxy ingress
+        run: |
+          set -euo pipefail
+          # The apex remains DNS-only so MX and mail host routing reaches the origin.
+          for origin in 'https://www.2send.tools'; do
+            headers_file="$(mktemp)"
+            page_file="$(mktemp)"
+            trap 'rm -f "$headers_file" "$page_file"' EXIT
+            curl_exit=0
+            status="$(curl --silent --show-error --user-agent "$UPTIME_USER_AGENT" --head --location --proto '=https' --proto-redir '=https' --max-redirs 3 --connect-timeout 10 --max-time 20 --retry 2 --retry-delay 3 --retry-connrefused --dump-header "$headers_file" --output /dev/null --write-out '%{http_code}' "$origin/")" || curl_exit=$?
+            if [[ "$curl_exit" != "0" || "$status" != "200" ]]; then
+              echo "::error::Production ingress probe failed (curl exit $curl_exit, HTTP ${status:-unknown}). Sanitized diagnostics follow."
+              python3 scripts/describe-http-failure.py "$headers_file" "$page_file"
+              exit 1
+            fi
+            headers="$(cat "$headers_file")"
+            if ! grep -Eiq '^cf-ray:[[:space:]]*[^[:space:]]+' <<<"$headers"; then
+              echo "::error::No Cloudflare CF-Ray response header from $origin. Verify the DNS record is proxied."
+              python3 scripts/describe-http-failure.py "$headers_file" "$page_file"
+              exit 1
+            fi
+            rm -f "$headers_file" "$page_file"
+            trap - EXIT
+          done
+
+      - name: Verify apex and www HTTPS previews
+        run: |
+          set -euo pipefail
+          for origin in 'https://2send.tools' 'https://www.2send.tools'; do
+            page_file="$(mktemp)"
+            trap 'rm -f "$page_file"' EXIT
+            status="$(curl --fail --silent --show-error --user-agent "$UPTIME_USER_AGENT" --location --proto '=https' --proto-redir '=https' --max-redirs 3 --connect-timeout 10 --max-time 20 --retry 2 --retry-delay 3 --retry-connrefused --output "$page_file" --write-out '%{http_code}' "$origin/")"
+            test "$status" = '200'
+            grep -Fq '<title>Large File Sharing Preview | 2send.tools</title>' "$page_file"
+            grep -Fq 'name="robots" content="noindex, nofollow"' "$page_file"
+            printf 'Production HTTPS preview is healthy: %s\n' "$origin"
+            rm -f "$page_file"
+          done
+
+          for feature_origin in 'https://2send.tools' 'https://www.2send.tools'; do
+            feature_file="$(mktemp)"
+            trap 'rm -f "$feature_file"' EXIT
+            status="$(curl --fail --silent --show-error --user-agent "$UPTIME_USER_AGENT" --location --proto '=https' --proto-redir '=https' --max-redirs 3 --connect-timeout 10 --max-time 20 --retry 2 --retry-delay 3 --retry-connrefused --output "$feature_file" --write-out '%{http_code}' "$feature_origin/features/")"
+            test "$status" = '200'
+            grep -Fq '<title>Features | 2send.tools</title>' "$feature_file"
+            grep -Fq 'name="robots" content="noindex, nofollow"' "$feature_file"
+            grep -Fq 'Direct transfers with presigned URLs' "$feature_file"
+            grep -Fq 'short-lived presigned URLs for upload parts and recipient downloads' "$feature_file"
+            grep -Fq 'The public preview does not accept or deliver files' "$feature_file"
+            printf 'Production features page is healthy: %s/features/\n' "$feature_origin"
+            rm -f "$feature_file"
+          done
+
+          for origin in 'https://2send.tools' 'https://www.2send.tools'; do
+            for page in 'how-it-works/|How Transfers Will Work | 2send.tools' 'pricing/|Plans and Pricing | 2send.tools' 'security/|Security | 2send.tools' 'faq/|Frequently Asked Questions | 2send.tools' 'help/|Help Center | 2send.tools' 'help/upload-limits/|Planned upload limits | 2send.tools Help' 'terms/|Terms of Service Draft | 2send.tools' 'privacy/|Privacy Notice Draft | 2send.tools' 'acceptable-use/|Acceptable Use Draft | 2send.tools' 'report-abuse/|Report Abuse | 2send.tools' 'status/|Service Status | 2send.tools' 'contact/|Contact | 2send.tools' 'send/|Send Files Preview | 2send.tools'; do
+              route="${page%%|*}"
+              title="${page#*|}"
+              page_file="$(mktemp)"
+              trap 'rm -f "$page_file"' EXIT
+              status="$(curl --fail --silent --show-error --user-agent "$UPTIME_USER_AGENT" --location --proto '=https' --proto-redir '=https' --max-redirs 3 --connect-timeout 10 --max-time 20 --retry 2 --retry-delay 3 --retry-connrefused --output "$page_file" --write-out '%{http_code}' "$origin/$route")"
+              test "$status" = '200'
+              grep -Fq "<title>$title</title>" "$page_file"
+              grep -Fq 'name="robots" content="noindex, nofollow"' "$page_file"
+              printf 'Production preview route is healthy: %s/%s\n' "$origin" "$route"
+              rm -f "$page_file"
+            done
+          done
+
+      - name: Verify production CSP remains hash-based
+        run: |
+          set -euo pipefail
+          for origin in 'https://2send.tools' 'https://www.2send.tools'; do
+            csp_check_url="$origin/?csp-check=${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+            headers="$(curl --fail --silent --show-error --user-agent "$UPTIME_USER_AGENT" --head --location --proto '=https' --proto-redir '=https' --max-redirs 3 --connect-timeout 10 --max-time 20 --retry 2 --retry-delay 3 --retry-connrefused --header 'Cache-Control: no-cache' "$csp_check_url")"
+            grep -Eiq '^content-security-policy:.*script-src[^;]*sha256-' <<<"$headers"
+            grep -Eiq '^strict-transport-security:.*max-age=31536000' <<<"$headers"
+            if grep -Eiq '^content-security-policy:.*script-src[^;]*(unsafe-inline|unsafe-eval)' <<<"$headers"; then
+              echo '::error::Production CSP must not allow arbitrary inline or evaluated JavaScript.'
+              exit 1
+            fi
+          done
+
+  branch-diagnostics:
+    name: Diagnose public www ingress from a branch
+    if: github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    env:
+      UPTIME_USER_AGENT: '2send-production-uptime/1.0 (+https://2send.tools)'
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check identified GET and HEAD requests without changing the site
+        run: |
+          set -euo pipefail
+          headers_file="$(mktemp)"
+          page_file="$(mktemp)"
+          trap 'rm -f "$headers_file" "$page_file"' EXIT
+          failed=0
+          for method in GET HEAD; do
+            request_options=()
+            [[ "$method" != HEAD ]] || request_options=(--head)
+            output_file="$page_file"
+            [[ "$method" != HEAD ]] || output_file=/dev/null
+            : > "$page_file"
+            curl_exit=0
+            status="$(curl --silent --show-error --user-agent "$UPTIME_USER_AGENT" "${request_options[@]}" --location --proto '=https' --proto-redir '=https' --max-redirs 3 --connect-timeout 10 --max-time 20 --dump-header "$headers_file" --output "$output_file" --write-out '%{http_code}' https://www.2send.tools/)" || curl_exit=$?
+            printf 'Identified %s request: curl exit %s, HTTP %s\n' "$method" "$curl_exit" "$status"
+            python3 scripts/describe-http-failure.py "$headers_file" "$page_file"
+            if [[ "$curl_exit" != 0 || "$status" != 200 ]]; then failed=1; fi
+          done
+          exit "$failed"
